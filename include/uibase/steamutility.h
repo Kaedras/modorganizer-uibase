@@ -68,12 +68,12 @@ QDLLEXPORT QString appIdByGamePath(const QString& gameLocation);
 QDLLEXPORT QString protonByPrefixPath(const QDir& prefixPath);
 
 /**
- * @brief Gets the linux runtime that should be used for the specified game.
+ * @brief Gets the linux runtime that should be used for the specified game
  * @details Reads `Steam/appcache/appconfig.vdf` and
  * `<gameLocation>/../../appmanifest_<appID>.vdf` to determine the linux runtime to use
- * for the specified game. Retrieving this dynamically is required because game updates
- * and beta/legacy branches can require different runtimes.
- * @note This is only relevant for native linux games.
+ * for the specified game. Retrieving this dynamically is required because this may
+ * change with game updates and beta/legacy branches can require different runtimes
+ * @note This is only relevant for native linux games
  * @throws std::runtime_error
  */
 QDLLEXPORT QString getRequiredLinuxRuntime(const QString& gameLocation,
