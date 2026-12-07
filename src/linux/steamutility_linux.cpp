@@ -3,7 +3,6 @@
 #include "log.h"
 #include "utility.h"
 #include <sys/mman.h>
-#include <vdf_parser.hpp>
 
 using namespace Qt::StringLiterals;
 using namespace std;
@@ -12,109 +11,6 @@ namespace
 {
 
 using namespace MOBase;
-
-QString protonNameByAppID(const QString& appID)
-{
-  // proton versions can be parsed from <steamDir>/config/config.vdf
-  // InstallConfigStore -> Software -> Valve -> Steam -> CompatToolMapping
-  // default version is stored as appID 0
-  try {
-    QDir steamDir(findSteamCached());
-    if (!steamDir.exists()) {
-      return {};
-    }
-
-    string configPath = steamDir.filesystemAbsolutePath() / "config/config.vdf";
-
-    log::debug("parsing {}", configPath);
-
-    ifstream config(configPath);
-    if (!config.is_open()) {
-      const int error = errno;
-      log::error("could not open steam config file {}: {}", configPath,
-                 strerror(error));
-      return {};
-    }
-    auto root     = tyti::vdf::read(config);
-    auto software = root.childs.at("Software");
-    // according to ProtonUp-Qt source code, the key can either be "Valve" or "valve"
-    auto valve = software->childs["Valve"];
-    if (valve == nullptr) {
-      // "Valve" does not exist, try "valve"
-      valve = software->childs.at("valve");
-    }
-    auto compatToolMapping = valve->childs.at("Steam")->childs.at("CompatToolMapping");
-    auto tmp               = compatToolMapping->childs[appID.toStdString()];
-    if (tmp != nullptr) {
-      return QString::fromStdString(tmp->attribs.at("name"));
-    }
-    // version is not set manually, use the version from appID 0
-    return QString::fromStdString(
-        compatToolMapping->childs.at("0")->attribs.at("name"));
-  } catch (const out_of_range& ex) {
-    log::error("Error getting proton name for appid {}, {}", appID, ex.what());
-    return {};
-  }
-}
-
-QString protonByAppID(const QString& appID)
-{
-  QDir steamDir(findSteamCached());
-  if (!steamDir.exists()) {
-    return {};
-  }
-
-  QString protonName = protonNameByAppID(appID);
-  if (protonName.isEmpty()) {
-    return {};
-  }
-
-  log::debug("Found proton name {}", protonName);
-
-  // create the directory name from proton name, e.g.
-  // proton_411 -> Proton 4.11
-  // proton_5 -> Proton 5.0
-  // proton_513 -> Proton 5.13
-
-  QString proton;
-  if (protonName.startsWith("proton_"_L1)) {
-    // normal proton, installed as steam tool
-
-    // convert "proton_<version>" to "Proton <version>"
-    protonName.replace("proton_"_L1, "Proton "_L1);
-
-    static const QRegularExpression regex(u"\\d"_s);
-    qsizetype index = protonName.indexOf(regex);
-    if (index == -1) {
-      log::error("Could not find proton path for appid {}", appID);
-      return {};
-    }
-
-    // append `.0` if name contains a single digit
-    if (index == protonName.size() - 1) {
-      protonName.append(".0"_L1);
-    } else {
-      // insert `.` after first digit
-      protonName.insert(index + 1, '.');
-    }
-
-    proton = findSteamGame(protonName, u"proton"_s);
-    if (proton.isEmpty()) {
-      log::error("Could not find proton path for '{}'", protonName);
-      return {};
-    }
-  } else {
-    // custom proton e.g. GE-Proton9-25, located in <steamDir>/compatibilitytools.d/
-    proton = steamDir.absolutePath() % u"/compatibilitytools.d/"_s % protonName %
-             u"/proton"_s;
-    if (!QFile::exists(proton)) {
-      log::error("Detected proton path \"{}\" does not exist", proton);
-      return {};
-    }
-  }
-  log::debug("Proton found at '{}'", proton);
-  return proton;
-}
 
 constexpr size_t stringTableOffsetLocation    = 8;
 constexpr size_t indexSizeOffsetLocation      = 20;
@@ -191,7 +87,7 @@ struct BinaryVdfDocument
   unordered_map<string_view, BinaryVdfValue> values;
 };
 
-using BinaryVdfData = std::variant<BinaryVdfDocument, string_view, Unused>;
+using BinaryVdfData = variant<BinaryVdfDocument, string_view, Unused>;
 
 struct BinaryVdfValue
 {
@@ -209,8 +105,6 @@ public:
   explicit Reader(const span<const uint8_t> data)
       : m_data(data), m_position(0), m_size(data.size())
   {}
-
-  [[nodiscard]] size_t tell() const { return m_position; }
 
   void seek(const size_t offset, const int whence)
   {
@@ -257,14 +151,13 @@ public:
   }
 
   template <typename T>
-  std::span<const T> readArray(size_t length)
+  span<const T> readArray(size_t length)
   {
     if (!canRead(sizeof(T) * length)) {
       throw runtime_error("Read is out of range");
     }
 
-    std::span<const T> result = {static_cast<const T*>(m_data.data() + m_position),
-                                 length};
+    span<const T> result = {static_cast<const T*>(m_data.data() + m_position), length};
     m_position += sizeof(T) * length;
     return result;
   }
@@ -286,9 +179,9 @@ string_view Reader::read()
   const auto* start      = m_data.data() + m_position;
   const size_t remaining = m_data.size() - m_position;
 
-  const void* found = std::memchr(start, '\0', remaining);
+  const void* found = memchr(start, '\0', remaining);
   if (found == nullptr) {
-    throw std::out_of_range("EOF");
+    throw out_of_range("EOF");
   }
 
   const auto* end   = static_cast<const uint8_t*>(found);
@@ -302,14 +195,10 @@ string_view Reader::read()
 class BinaryVdf : public Reader
 {
 public:
-  explicit BinaryVdf(const std::span<const uint8_t> data)
-      : Reader(data), m_strings(nullptr)
+  explicit BinaryVdf(const span<const uint8_t> data,
+                     const vector<string_view>& stringTable)
+      : Reader(data), m_strings(stringTable)
   {}
-
-  void setStringTable(const std::vector<std::string_view>* stringTable)
-  {
-    m_strings = stringTable;
-  }
 
   void parse()
   {
@@ -322,7 +211,7 @@ public:
 
 private:
   BinaryVdfDocument m_document;
-  const std::vector<std::string_view>* m_strings;
+  const vector<string_view>& m_strings;
 
   BinaryVdfValue parseValue()
   {
@@ -337,11 +226,7 @@ private:
       throw runtime_error("Invalid value type " + to_string(value.type));
     }
 
-    if (m_strings == nullptr) {
-      value.name = read<string_view>();
-    } else {
-      value.name = (*m_strings)[read<uint32_t>()];
-    }
+    value.name = m_strings[read<uint32_t>()];
 
     switch (value.type) {
     case NONE:
@@ -377,11 +262,10 @@ private:
     return value;
   }
 
-  BinaryVdfDocument parseDocument(std::string_view name)
+  BinaryVdfDocument parseDocument(string_view name)
   {
     BinaryVdfDocument document;
     document.name = name;
-    document.values.reserve(10);
     while (true) {
       auto result = parseValue();
       if (result.type == NUMTYPES) {
@@ -454,12 +338,6 @@ QString protonByPrefixPath(const QDir& prefixPath)
   if (!prefixPath.exists()) {
     log::error("prefix path {} does not exist", prefixPath.absolutePath());
     return {};
-  }
-
-  // fallback for old proton versions
-  if (!prefixPath.exists(u"config_info"_s)) {
-    log::debug("config_info does not exist, falling back to protonByAppID()");
-    return protonByAppID(prefixPath.dirName());
   }
 
   QFile info(prefixPath.absoluteFilePath(u"config_info"_s));
@@ -536,30 +414,24 @@ QString getRequiredLinuxRuntime(const QString& gameLocation,
 
     // check version
     const auto version = reader.read<uint8_t>();
-
-    if (version < 36 || version > 41) {
+    if (version != 41) {
       throw runtime_error("Invalid or unsupported appinfo version: " +
                           to_string(version));
     }
 
-    const bool hasStringTable = version == 41;
+    vector<string_view> stringTable;
+    reader.seek(stringTableOffsetLocation, SEEK_SET);
+    const auto offset = reader.read<int64_t>();
 
-    vector<string_view> strings;
-    if (hasStringTable) {
-      // file uses a string table
-      reader.seek(stringTableOffsetLocation, SEEK_SET);
-      const auto offset = reader.read<int64_t>();
+    reader.seek(offset, SEEK_SET);
 
-      reader.seek(offset, SEEK_SET);
+    const auto length = reader.read<uint32_t>();
 
-      const auto length = reader.read<uint32_t>();
-
-      strings.reserve(length);
-      for (uint32_t i = 0; i < length; ++i) {
-        strings.push_back(reader.read<string_view>());
-      }
-      reader.seek(stringTableOffsetLocation + 8, SEEK_SET);
+    stringTable.reserve(length);
+    for (uint32_t i = 0; i < length; ++i) {
+      stringTable.push_back(reader.read<string_view>());
     }
+    reader.seek(stringTableOffsetLocation + 8, SEEK_SET);
 
     while (true) {
       const auto entryAppID = reader.read<uint32_t>();
@@ -573,21 +445,18 @@ QString getRequiredLinuxRuntime(const QString& gameLocation,
         reader.seek(size, SEEK_CUR);
       } else {
         // 3 * uint32_t
-        size_t offset = 12;
+        size_t nextOffset = 12;
         // calculate offset of binary vdf section based on version
         // >= 38: uint64_t + SHA-1 -> 28 byte
         // >= 40: above + SHA-1 -> 48 byte
         if (version >= 40) {
-          offset += 48;
+          nextOffset += 48;
         } else if (version >= 38) {
-          offset += 28;
+          nextOffset += 28;
         }
 
-        reader.seek(offset, SEEK_CUR);
-        BinaryVdf vdf(reader.readArray<uint8_t>(size));
-        if (hasStringTable) {
-          vdf.setStringTable(&strings);
-        }
+        reader.seek(nextOffset, SEEK_CUR);
+        BinaryVdf vdf(reader.readArray<uint8_t>(size), stringTable);
         vdf.parse();
 
         return processBinaryVdf(vdf);
@@ -634,7 +503,7 @@ QString getRequiredLinuxRuntime(const QString& gameLocation,
     auto getDataEntryInfo = [&] {
       while (true) {
         if (reader.read<uint32_t>() == appIDInt) {
-          return std::pair{reader.read<uint32_t>(), reader.read<uint32_t>()};
+          return pair{reader.read<uint32_t>(), reader.read<uint32_t>()};
         }
 
         reader.seek(additionalContextCountOffset, SEEK_CUR);
@@ -642,6 +511,7 @@ QString getRequiredLinuxRuntime(const QString& gameLocation,
         const auto additionalContentCount = reader.read<uint32_t>();
         reader.seek(additionalContentCount * 4 + releaseStateFixedSize, SEEK_CUR);
 
+        // skip past next 0
         while (reader.read<uint8_t>() != 0) {
         }
       }
@@ -658,8 +528,7 @@ QString getRequiredLinuxRuntime(const QString& gameLocation,
     }
 
     reader.seek(dataOffset + sha1Size, SEEK_CUR);
-    BinaryVdf vdf(reader.readArray<uint8_t>(dataSize));
-    vdf.setStringTable(&stringTable);
+    BinaryVdf vdf(reader.readArray<uint8_t>(dataSize), stringTable);
     vdf.parse();
 
     return processBinaryVdf(vdf);
