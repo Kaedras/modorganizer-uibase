@@ -444,7 +444,7 @@ QString findSteam()
     }
   }
 
-  return "";
+  return {};
 }
 
 QString protonByPrefixPath(const QDir& prefixPath)
